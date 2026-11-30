@@ -1,0 +1,15 @@
+{
+  "designer_model": "SET_DESIGNER_MODEL",
+  "team_model": null,
+  "mode": "counterfactual",
+  "seed": 68,
+  "train_count": 10,
+  "repeats": 1,
+  "rounds": 5,
+  "candidates": 3,
+  "validate_every": 3,
+  "max_actions": 8,
+  "attempts": 1,
+  "pass_threshold": 0.9,
+  "failure_penalty_usd": 0.05
+}
