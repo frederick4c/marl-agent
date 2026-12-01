@@ -29,6 +29,7 @@ ROLES = ("planner", "verifier", "executor")
 
 class OptimisationConfig(Contract):
     designer_model: str = Field(min_length=1)
+    designer_reasoning_effort: Literal["low", "medium", "high", "xhigh"] = "low"
     team_model: Optional[str] = None
     mode: Literal["counterfactual", "shared"] = "counterfactual"
     seed: int = 68
@@ -144,6 +145,7 @@ class PromptDesigner:
         (directory / "instruction.txt").write_text(instruction, encoding="utf-8")
         trace = JsonlTrace(directory / "events.jsonl", self.key)
         client = GrokClient(self.key, self.config.designer_model, trace.emit,
+                            reasoning_effort=self.config.designer_reasoning_effort,
                             attempts=self.config.attempts)
         messages = [{"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(payload)}]

@@ -64,7 +64,7 @@ Use `--split train`, `--split validation` or `--split test`; `--count` optionall
 
 ## Prompt optimisation
 
-Set `designer_model` in `optimisation.json` to the Grok model that will propose prompts. The team uses `XAI_MODEL` unless `team_model` is explicitly configured. Run:
+The optimiser config uses `grok-4.7` with low reasoning for prompt design. Set `designer_model` and `designer_reasoning_effort` in `optimisation.json` to change those settings. The team uses `XAI_MODEL` unless `team_model` is explicitly configured. Run:
 
 ```sh
 python scripts/optimise_prompts.py --config optimisation.json

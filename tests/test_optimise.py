@@ -117,3 +117,8 @@ def test_incomplete_candidate_cannot_win(tmp_path):
     final = optimise(cfg, tmp_path / "search", initial, ["train"], ["validation"], evaluate,
                      lambda *args: [Candidate(prompt="new", rationale="cheaper")])
     assert final == initial
+
+
+def test_config_defaults_designer_to_grok47_low():
+    cfg = OptimisationConfig(designer_model="grok-4.7")
+    assert cfg.designer_reasoning_effort == "low"

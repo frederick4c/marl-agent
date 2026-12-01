@@ -169,3 +169,15 @@ def test_structured_schema_reaches_xai_request():
     assert [request["prompt_cache_key"] for request in requests] == ["run-123:planner", "run-123:planner", "run-123:executor"]
     assert "response_format" not in requests[2]
     llm.close()
+
+
+def test_reasoning_effort_is_passed_through_api_extra_body():
+    requests = []
+    def create(**kwargs):
+        requests.append(kwargs)
+        return completion("ok")
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=lambda: None)
+    llm = GrokClient("secret", "grok-4.7", lambda *args, **kwargs: None,
+                     reasoning_effort="low", client=client)
+    llm.complete("designer", [], [])
+    assert requests[0]["extra_body"]["reasoning_effort"] == "low"

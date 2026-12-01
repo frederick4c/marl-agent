@@ -1,5 +1,6 @@
 {
-  "designer_model": "SET_DESIGNER_MODEL",
+  "designer_model": "grok-4.7",
+  "designer_reasoning_effort": "low",
   "team_model": null,
   "mode": "counterfactual",
   "seed": 68,
