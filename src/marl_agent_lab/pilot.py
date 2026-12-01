@@ -17,12 +17,12 @@ from tool_sandbox.common.execution_context import ExecutionContext
 
 from .designer_context import environment_context, training_diagnostics
 from .llm import GrokClient
-from .optimise import Candidate, ROLES, snapshot, write_json
+from .experiment_files import ROLES, snapshot, write_json
 from .pilot_audit import audit
 from .pilot_suite import CLOCK, TRAIN, VALIDATION, batches, pilot_clock
 from .reward import TICKS_PER_USD, task_reward
 from .scenarios import select_scenarios
-from .schemas import Contract, PilotPlan
+from .schemas import Candidate, Contract, PilotPlan
 from .smoke import IncompleteRunError, ROOT, revision, run
 from .team import PROMPT_DIRECTORY, TOOL_RULES, TeamStopped
 from .tracing import JsonlTrace

@@ -8,8 +8,8 @@ from tool_sandbox.common.tool_discovery import ToolBackend
 from tool_sandbox.scenarios.single_tool_call_scenarios import named_single_tool_call_scenarios
 
 from marl_agent_lab.designer_context import environment_context, training_diagnostics
-from marl_agent_lab.optimise import OptimisationConfig, PromptDesigner, aggregate
-from marl_agent_lab import optimise as module
+from scripts.legacy.optimise_prompts import OptimisationConfig, PromptDesigner, aggregate
+from scripts.legacy import optimise_prompts as module
 
 
 def training_trace(tmp_path):

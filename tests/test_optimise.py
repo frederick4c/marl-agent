@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from marl_agent_lab.optimise import (Candidate, OptimisationConfig, ROLES, aggregate,
+from scripts.legacy.optimise_prompts import (Candidate, OptimisationConfig, ROLES, aggregate,
                                      counterfactual_credit, optimise, RolloutEvaluator)
 from marl_agent_lab.reward import task_reward
-from marl_agent_lab import optimise as module
+from scripts.legacy import optimise_prompts as module
 from marl_agent_lab.team import TeamStopped
 
 

@@ -66,3 +66,8 @@ class VerifierInput(Contract):
     user_messages: Tuple[str, ...]
     observations: Tuple[Observation, ...]
     plan: Plan
+
+
+class Candidate(Contract):
+    rationale: str = Field(min_length=1, max_length=1000)
+    prompt: str = Field(min_length=1, max_length=20000)

@@ -6,7 +6,7 @@ Does counterfactual credit help a prompt designer reduce API cost at comparable 
 
 ## Pilot protocol
 
-Use [the pilot CLI](scripts/prompt_pilot.py) to calibrate saved prompts or run a shared-reward or credit-guided search. Run with `--dry-run` to inspect the selected cases first. The CLI is the source for defaults and arguments. The older baseline and optimiser commands reproduce the previous protocol.
+Use [the pilot CLI](scripts/prompt_pilot.py) to calibrate saved prompts or run a shared-reward or credit-guided search. Run with `--dry-run` to inspect the selected cases first. The CLI is the source for defaults and arguments. For the original training protocol, use the [legacy optimiser](scripts/legacy/optimise_prompts.py) and its [config](scripts/legacy/optimisation.json).
 
 - **Runtime.** The pilot gives the Planner distinct act, clarify and finish decisions. The Verifier approves actions before execution. A missing Executor tool call gets one retry and, if still blocked, one replan. Recovery adds no automatic repeat of a successful write. Tool descriptions include runtime preconditions because the JSON schema alone does not capture requirements such as search filters. The pilot fixes the ToolSandbox clock and time zone so relative-date comparisons share the same starting conditions.
 - **Audit.** [The pilot suite](src/marl_agent_lab/pilot_suite.py) groups variants by task family. [Deterministic audits](src/marl_agent_lab/pilot_audit.py) check state changes, grounded answers and explained refusals. ToolSandbox similarity and the original failure-penalty reward remain in rollout records for comparison. Unrecognised wording is flagged for review where the audit supports that distinction. An incomplete audit or unknown billing prevents promotion.

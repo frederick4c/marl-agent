@@ -1,7 +1,7 @@
-"""Explicit coordinate search over prompt sets with optional counterfactual credit."""
+#!/usr/bin/env python3
+"""Legacy coordinate search over prompt sets with optional counterfactual credit."""
 import argparse
 import copy
-import hashlib
 import json
 import os
 import random
@@ -14,17 +14,18 @@ from dotenv import load_dotenv
 from openai import NOT_GIVEN
 from pydantic import Field, ValidationError
 
-from .llm import GrokClient
-from .designer_context import environment_context, training_diagnostics
-from .reward import task_reward
-from .schemas import Contract
-from .scenarios import select_scenarios
-from .smoke import ROOT, run, revision, IncompleteRunError
-from .splits import load_splits
-from .team import TeamStopped, PROMPT_DIRECTORY
-from .tracing import JsonlTrace, summarise_usage
+from marl_agent_lab.llm import GrokClient
+from marl_agent_lab.designer_context import environment_context, training_diagnostics
+from marl_agent_lab.experiment_files import ROLES, snapshot, write_json
+from marl_agent_lab.reward import task_reward
+from marl_agent_lab.schemas import Candidate, Contract
+from marl_agent_lab.scenarios import select_scenarios
+from marl_agent_lab.smoke import ROOT, run, revision, IncompleteRunError
+from marl_agent_lab.splits import load_splits
+from marl_agent_lab.team import TeamStopped, PROMPT_DIRECTORY
+from marl_agent_lab.tracing import JsonlTrace, summarise_usage
 
-ROLES = ("planner", "verifier", "executor")
+LEGACY_DIRECTORY = Path(__file__).resolve().parent
 
 
 class OptimisationConfig(Contract):
@@ -44,27 +45,8 @@ class OptimisationConfig(Contract):
     failure_penalty_usd: float = Field(default=0.05, ge=0, allow_inf_nan=False)
 
 
-class Candidate(Contract):
-    rationale: str = Field(min_length=1, max_length=1000)
-    prompt: str = Field(min_length=1, max_length=20000)
-
-
 class Proposals(Contract):
     candidates: Tuple[Candidate, ...]
-
-
-def write_json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def snapshot(directory, prompts):
-    directory.mkdir(parents=True, exist_ok=False)
-    hashes = {}
-    for role in ROLES:
-        (directory / f"{role}.txt").write_text(prompts[role], encoding="utf-8")
-        hashes[role] = hashlib.sha256(prompts[role].encode()).hexdigest()
-    write_json(directory / "hashes.json", hashes)
-    return hashes
 
 
 def aggregate(rows):
@@ -140,7 +122,7 @@ class PromptDesigner:
                               "pass_threshold_strictly_greater_than": self.config.pass_threshold,
                               "failure_penalty_usd": self.config.failure_penalty_usd},
                    "candidate_count": self.config.candidates}
-        instruction = (ROOT / "prompts" / "designer.txt").read_text(encoding="utf-8")
+        instruction = (LEGACY_DIRECTORY / "designer.txt").read_text(encoding="utf-8")
         write_json(directory / "input.json", payload)
         (directory / "instruction.txt").write_text(instruction, encoding="utf-8")
         trace = JsonlTrace(directory / "events.jsonl", self.key)
@@ -255,7 +237,7 @@ def expenditure(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "optimisation.json")
+    parser.add_argument("--config", type=Path, default=LEGACY_DIRECTORY / "optimisation.json")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
@@ -282,3 +264,7 @@ def main():
         if directory.exists():
             write_json(directory / "expenditure.json", expenditure(directory))
             write_json(directory / "benchmark.json", {"toolsandbox_commit": revision()})
+
+
+if __name__ == "__main__":
+    main()
