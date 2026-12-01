@@ -26,6 +26,12 @@ The designer picks one role, writes three candidate prompts and nominates a fina
 
 The pilot uses eight training tasks and three validation tasks from separate families. Validation measures how the resulting prompts behave and stays out of prompt design. The search cap covers training rollouts and designer calls. Validation is billed separately, and the last request can put spending over the cap.
 
+Resume a stopped search in the same results directory. Completed work is reused, and prior observed spend counts towards the same budget. A timed-out request may still be billed, so earlier unknown charges remain visible. The designer’s default read timeout is 300 seconds. Use `--designer-timeout` to adjust it.
+
+```sh
+python scripts/prompt_pilot.py search --resume results/prompt_pilot_RUN_ID
+```
+
 Use `--mode credit` to give the designer feedback from reruns that restore one changed prompt to its original version while keeping the other prompts fixed. Use `calibrate` to measure rollout variation and compare saved Planner and Executor edits.
 
 ```sh

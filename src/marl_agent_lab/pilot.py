@@ -1,10 +1,12 @@
 """Calibrate and run the audited cooperative prompt search."""
 import argparse
+import hashlib
 import json
 import os
 import random
 import statistics
 from collections import defaultdict
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal, Optional, Tuple
@@ -17,8 +19,9 @@ from tool_sandbox.common.execution_context import ExecutionContext
 
 from .designer_context import environment_context, training_diagnostics
 from .llm import GrokClient
-from .experiment_files import ROLES, snapshot, write_json
+from .experiment_files import ROLES, snapshot, write_json, write_text
 from .pilot_audit import audit
+from .pilot_checkpoints import lock, read_jsonl, recover_spend, remap_saved_path, save_task
 from .pilot_suite import CLOCK, TRAIN, VALIDATION, batches, pilot_clock
 from .reward import TICKS_PER_USD, task_reward
 from .scenarios import select_scenarios
@@ -34,6 +37,7 @@ class PilotConfig(Contract):
     team_model: str
     designer_model: str = "grok-4.7"
     designer_reasoning_effort: Literal["low"] = "low"
+    designer_timeout: int = Field(default=300, gt=0)
     seed: int = 68
     rounds: int = Field(default=3, ge=1, le=3)
     max_actions: Literal[8] = 8
@@ -59,15 +63,22 @@ class Spend:
         self.limit_ticks = limit_ticks
         self.stage = ""
         self.rows = defaultdict(lambda: {"ticks": 0, "calls": 0, "unknown": 0})
+        self.prior_unknown = {}
+
+    def resume(self, directory):
+        recover_spend(directory, self)
+        self.prior_unknown = {stage: row["unknown"] for stage, row in self.rows.items()}
+
+    def unknown_since_start(self, stage):
+        return self.rows[stage]["unknown"] > self.prior_unknown.get(stage, 0)
 
     def check(self):
         search = [row for stage, row in self.rows.items() if stage != "validation"]
-        active = self.rows[self.stage]
         if self.stage == "validation":
-            if active["unknown"]:
+            if self.unknown_since_start("validation"):
                 raise BudgetStop("validation billing is unknown")
             return
-        if any(row["unknown"] for row in search):
+        if any(self.unknown_since_start(stage) for stage in self.rows if stage != "validation"):
             raise BudgetStop("search billing is unknown")
         if sum(row["ticks"] for row in search) >= self.limit_ticks:
             raise BudgetStop("search budget reached")
@@ -141,8 +152,9 @@ def paired_effect(incumbent, challenger):
 
 
 class PilotRollouts:
-    def __init__(self, key, config, scenarios, spend):
+    def __init__(self, key, config, scenarios, spend, *, resume_directory=None):
         self.key, self.config, self.scenarios, self.spend = key, config, scenarios, spend
+        self.resume_directory = resume_directory
 
     def run_one(self, directory, name, repeat):
         run_id = uuid4().hex
@@ -171,16 +183,27 @@ class PilotRollouts:
                "similarity": similarity, "error_type": reason,
                "audit_passed": audit_passed, "audit_reason": audit_reason,
                **task_reward(status, similarity, usage)}
-        with (directory / "tasks.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row) + "\n")
+        save_task(directory / "tasks.jsonl", row)
         if interrupted:
             raise interrupted
         return row
 
     def __call__(self, root, stage, variants, tasks, repeats, seed):
         self.spend.stage = stage
+        saved = {}
+        expected = {(name, repeat) for repeat in range(repeats) for name in tasks}
         for label, prompts in variants.items():
-            snapshot(root / label, prompts)
+            directory = root / label
+            snapshot(directory, prompts, reuse=self.resume_directory is not None)
+            rows = read_jsonl(directory / "tasks.jsonl") if self.resume_directory else []
+            saved[label] = {}
+            for row in rows:
+                key = (row["scenario"], row["repeat"])
+                if key not in expected:
+                    raise ValueError(f"checkpoint has an unexpected task or repeat: {directory}")
+                if row["usable"] and row.get("error_type") != "BudgetStop":
+                    row["run_dir"] = str(remap_saved_path(row["run_dir"], self.resume_directory))
+                    saved[label][key] = row
         results = {label: [] for label in variants}
         rng = random.Random(seed)
         for repeat in range(repeats):
@@ -188,10 +211,17 @@ class PilotRollouts:
                 labels = list(variants)
                 rng.shuffle(labels)
                 for label in labels:
-                    self.spend.check()
-                    results[label].append(self.run_one(root / label, name, repeat))
+                    row = saved[label].get((name, repeat))
+                    if row is None:
+                        self.spend.check()
+                        row = self.run_one(root / label, name, repeat)
+                    else:
+                        print(f"Reuse {stage}/{label}: {name} (repeat {repeat + 1})", flush=True)
+                    results[label].append(row)
         for label, rows in results.items():
             write_json(root / label / "evaluation.json", {**summary(rows), "rows": rows})
+        if self.spend.unknown_since_start(stage):
+            raise BudgetStop(f"{stage} billing is unknown")
         if stage != "validation" and self.spend.report()["search_ticks"] > self.spend.limit_ticks:
             raise BudgetStop("last request exceeded the search budget")
         return results
@@ -221,21 +251,42 @@ class PilotDesigner:
 
     def __call__(self, directory, payload, contract, validate):
         self.spend.stage = "designer"
-        directory.mkdir(parents=True)
-        trace = JsonlTrace(directory / "events.jsonl", self.key)
+        directory.mkdir(parents=True, exist_ok=True)
+        output_path = directory / "output.json"
+        input_path = directory / "input.json"
+        if input_path.exists():
+            saved = json.loads(input_path.read_text(encoding="utf-8"))
+            if saved != json.loads(json.dumps(payload)):
+                raise ValueError(f"checkpoint designer input differs: {input_path}")
+        else:
+            write_json(input_path, payload)
+        if output_path.exists():
+            output = contract.model_validate_json(output_path.read_text(encoding="utf-8"))
+            validate(output)
+            print(f"Reuse {directory.name}: saved designer output", flush=True)
+            return output
+        # Keep the original request log when explicitly retrying an interrupted stage.
+        attempt = directory
+        if (directory / "events.jsonl").exists():
+            attempt = directory / f"attempt_{uuid4().hex}"
+            attempt.mkdir()
+        trace = JsonlTrace(attempt / "events.jsonl", self.key)
 
         def emit(event, **fields):
             trace.emit(event, **fields)
             self.spend.observe(event, fields.get("usage"))
 
-        instruction = (PROMPT_DIRECTORY / "pilot_designer.txt").read_text(encoding="utf-8")
-        write_json(directory / "input.json", payload)
-        (directory / "instruction.txt").write_text(instruction, encoding="utf-8")
+        instruction_path = directory / "instruction.txt"
+        if instruction_path.exists():
+            instruction = instruction_path.read_text(encoding="utf-8")
+        else:
+            instruction = (PROMPT_DIRECTORY / "pilot_designer.txt").read_text(encoding="utf-8")
+            write_text(instruction_path, instruction)
         messages = [{"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
         client = GrokClient(self.key, self.config.designer_model, emit, attempts=1,
                             reasoning_effort=self.config.designer_reasoning_effort,
-                            before_request=self.spend.check)
+                            before_request=self.spend.check, read_timeout=self.config.designer_timeout)
         try:
             for _ in range(2):
                 response = client.complete("designer", messages, NOT_GIVEN,
@@ -249,7 +300,7 @@ class PilotDesigner:
                     messages.extend([{"role": "assistant", "content": content},
                                      {"role": "user", "content": "Correct the response: " + str(exc)}])
                 else:
-                    write_json(directory / "output.json", output.model_dump(mode="json"))
+                    write_json(output_path, output.model_dump(mode="json"))
                     return output
             return None
         finally:
@@ -350,32 +401,44 @@ def calibrate(directory, config, baseline, archived, train, evaluate):
                 "interaction": interaction, "identical_prompt_variation": variation})
 
 
-def search(directory, config, mode, baseline, training, validation, evaluate, design, calibration):
+def search(directory, config, mode, baseline, training, validation, evaluate, design, calibration, *, resume=False):
     incumbent = baseline
     history = []
     promotions = 0
     validated = None
+    stop_reason = None
     try:
         initial = evaluate(directory / "validation_initial", "validation", {"original": baseline},
                            validation, 3, config.seed)["original"]
         for index in range(config.rounds):
             round_dir = directory / f"round_{index + 1:03}"
-            round_dir.mkdir()
-            try:
-                incumbent, decision = edit_round(config, round_dir, mode, incumbent, baseline,
-                                                 training[index % 2], training[(index + 1) % 2],
-                                                 evaluate, design, history, index + 1, calibration)
-            except BudgetStop as exc:
-                nomination = round_dir / "nomination.json"
-                decision = json.loads(nomination.read_text()) if nomination.exists() else {"round": index + 1}
-                decision.update(confirmed=False, reason=str(exc))
-                history.append(decision)
-                write_json(round_dir / "decision.json", decision)
-                break
+            round_dir.mkdir(exist_ok=resume)
+            decision_path = round_dir / "decision.json"
+            accepted = round_dir / "accepted"
+            # The decision is the commit marker. Budget stops record a decision
+            # without an accepted snapshot and are replayed on resume.
+            if resume and decision_path.exists() and (accepted / "hashes.json").exists():
+                decision = json.loads(decision_path.read_text(encoding="utf-8"))
+                incumbent = read_prompts(accepted)
+                print(f"Reuse round {index + 1}: {decision['reason']}", flush=True)
+            else:
+                try:
+                    incumbent, decision = edit_round(config, round_dir, mode, incumbent, baseline,
+                                                     training[index % 2], training[(index + 1) % 2],
+                                                     evaluate, design, history, index + 1, calibration)
+                except BudgetStop as exc:
+                    nomination = round_dir / "nomination.json"
+                    decision = (json.loads(nomination.read_text(encoding="utf-8")) if nomination.exists()
+                                else {"round": index + 1})
+                    stop_reason = str(exc)
+                    decision.update(confirmed=False, reason=stop_reason)
+                    history.append(decision)
+                    write_json(decision_path, decision)
+                    break
+                snapshot(accepted, incumbent, reuse=resume)
+                write_json(decision_path, decision)
+                print(f"Round {index + 1}: {decision['reason']}", flush=True)
             history.append(decision)
-            write_json(round_dir / "decision.json", decision)
-            snapshot(round_dir / "accepted", incumbent)
-            print(f"Round {index + 1}: {decision['reason']}", flush=True)
             promotions += int(decision["confirmed"])
             if decision["confirmed"]:
                 validated = None
@@ -383,24 +446,32 @@ def search(directory, config, mode, baseline, training, validation, evaluate, de
                     validated = evaluate(round_dir / "validation", "validation", {"incumbent": incumbent},
                                          validation, 3, config.seed)["incumbent"]
         if validated is None:
-            validated = evaluate(directory / "validation_final", "validation", {"incumbent": incumbent},
+            final_eval = directory / "validation_final"
+            if resume and any(
+                (path := final_eval / "incumbent" / f"{role}.txt").exists()
+                and path.read_text(encoding="utf-8") != incumbent[role] for role in ROLES
+            ):
+                suffix = hashlib.sha256(json.dumps(incumbent, sort_keys=True).encode()).hexdigest()[:12]
+                final_eval = directory / f"validation_final_{suffix}"
+            validated = evaluate(final_eval, "validation", {"incumbent": incumbent},
                                  validation, 3, config.seed)["incumbent"]
         comparison = paired_effect(initial, validated)
         write_json(directory / "validation_comparison.json",
                    {**{k: v for k, v in comparison.items() if k not in ("eligible", "reason")},
                     "original": summary(initial), "final": summary(validated)})
     finally:
-        snapshot(directory / "final", incumbent)
+        final = directory / "final"
+        if resume and final.exists() and (
+            not (final / "hashes.json").exists() or read_prompts(final) != incumbent
+        ):
+            final.rename(directory / f"final_previous_{uuid4().hex}")
+        snapshot(final, incumbent, reuse=resume)
         write_json(directory / "decisions.json", history)
-        delivered = [p for p in directory.glob("round_*/designer_propose/events.jsonl")
-                     if any(json.loads(line).get("event") == "api_call" for line in p.read_text().splitlines())]
         write_json(directory / "summary.json",
                    {"promotions": promotions,
-                    "credit_exposed": any(
-                        any("pairs" in details for details in
-                            json.loads((p.parent / "input.json").read_text()).get("credit", {}).values())
-                        for p in delivered),
+                    "credit_exposed": any(d.get("credit_exposed", False) for d in history),
                     "rounds_recorded": len(history)})
+    return stop_reason
 
 
 def positive_budget(value):
@@ -413,34 +484,56 @@ def positive_budget(value):
     raise argparse.ArgumentTypeError("budget must be positive USD with at most ten decimal places")
 
 
+def positive_seconds(value):
+    seconds = int(value)
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return seconds
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("calibrate", "search"))
-    parser.add_argument("--reference", type=Path, default=PROMPT_DIRECTORY)
+    parser.add_argument("--resume", type=Path, help="continue a stopped search in its existing results directory")
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--archived-final", type=Path)
     parser.add_argument("--calibration-report", type=Path)
-    parser.add_argument("--mode", choices=("shared", "credit"), default="shared")
-    parser.add_argument("--budget-usd", type=positive_budget)
+    parser.add_argument("--mode", choices=("shared", "credit"))
+    parser.add_argument("--budget-usd", type=positive_budget, help="total observed search budget, including earlier spend on resume")
     parser.add_argument("--team-model")
-    parser.add_argument("--designer-model", default="grok-4.7")
-    parser.add_argument("--seed", type=int, default=68)
-    parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
-    parser.add_argument("--output", type=Path, default=ROOT / "results")
+    parser.add_argument("--designer-model")
+    parser.add_argument("--designer-timeout", type=positive_seconds, help="designer read timeout in seconds (default: 300)")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--rounds", type=int, choices=(1, 2, 3))
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    training = batches(args.seed)
-    train = [name for batch in training for name in batch]
-    validation = [name for names in VALIDATION.values() for name in names]
+
     installed = revision()
     if installed != (ROOT / "toolsandbox-revision.txt").read_text(encoding="utf-8").strip():
         parser.error("ToolSandbox checkout does not match toolsandbox-revision.txt")
+    load_dotenv(ROOT / ".env")
+    if args.resume:
+        if args.command != "search":
+            parser.error("--resume only supports search")
+        if any(getattr(args, option) is not None for option in (
+            "reference", "archived_final", "calibration_report", "mode", "team_model", "designer_model",
+            "seed", "rounds", "output",
+        )):
+            parser.error("--resume uses the saved experiment settings. Only budget and designer timeout can change.")
+        directory = args.resume.resolve()
+        if not (directory / "manifest.json").is_file():
+            parser.error(f"no pilot manifest in {directory}")
+        if args.dry_run:
+            resume_search(parser, args, installed, directory)
+        else:
+            with lock(directory):
+                resume_search(parser, args, installed, directory)
+        return
+
+    seed = args.seed if args.seed is not None else 68
     with pilot_clock():
-        scenarios, candidates = select_scenarios(args.seed)
-        if set(train + validation) - set(candidates):
-            parser.error("a pilot scenario is missing from the eligible ToolSandbox pool")
-        manifest = {"protocol": PROTOCOL, "benchmark": installed, "clock": CLOCK.isoformat(),
-                    "time_zone": "UTC", "training_families": TRAIN, "validation_families": VALIDATION,
-                    "screening_batches": training}
+        scenarios, manifest = describe_suite(parser, installed, seed)
         if args.dry_run:
             print(json.dumps(manifest, indent=2))
             return
@@ -448,39 +541,107 @@ def main():
             parser.error("pass --budget-usd for live runs")
         if args.command == "calibrate" and args.archived_final is None:
             parser.error("calibrate requires --archived-final")
-        load_dotenv(ROOT / ".env")
         model = args.team_model or os.getenv("XAI_MODEL")
         key = os.getenv("XAI_API_KEY")
         if not model or not key:
             parser.error("set XAI_API_KEY and either XAI_MODEL or --team-model")
-        cfg = PilotConfig(team_model=model, designer_model=args.designer_model,
-                          seed=args.seed, rounds=args.rounds)
-        baseline = read_prompts(args.reference)
+        cfg = PilotConfig(team_model=model, designer_model=args.designer_model or "grok-4.7",
+                          designer_timeout=args.designer_timeout or 300, seed=seed, rounds=args.rounds or 3)
+        baseline = read_prompts(args.reference or PROMPT_DIRECTORY)
         archived = read_prompts(args.archived_final) if args.command == "calibrate" else None
         calibration = (json.loads(args.calibration_report.read_text())["identical_prompt_variation"]
                        if args.calibration_report else None)
-        directory = args.output / f"prompt_pilot_{uuid4().hex}"
+        directory = ((args.output or ROOT / "results") / f"prompt_pilot_{uuid4().hex}").resolve()
         directory.mkdir(parents=True)
-        snapshot(directory / "reference", baseline)
-        write_json(directory / "manifest.json",
-                   {**manifest, "config": cfg.model_dump(mode="json"), "command": args.command,
-                    "mode": args.mode, "search_budget_ticks": args.budget_usd,
-                    "calibration_variation": calibration})
-        print(f"Experiment: {directory}", flush=True)
-        spend = Spend(args.budget_usd)
-        evaluate = PilotRollouts(key, cfg, scenarios, spend)
-        status = {"status": "complete"}
-        try:
-            if args.command == "calibrate":
-                calibrate(directory, cfg, baseline, archived, train, evaluate)
-            else:
-                design = PilotDesigner(key, cfg, {name: scenarios[name] for name in train}, spend)
-                search(directory, cfg, args.mode, baseline, training, validation, evaluate, design, calibration)
-                if spend.report()["search_ticks"] >= spend.limit_ticks or not spend.report()["complete"]:
-                    status = {"status": "stopped", "reason": "budget_or_unknown_billing"}
-        except BaseException as exc:
-            status = {"status": "stopped", "error_type": type(exc).__name__}
+        with lock(directory):
+            snapshot(directory / "reference", baseline)
+            manifest.update(config=cfg.model_dump(mode="json"), command=args.command, mode=args.mode or "shared",
+                            search_budget_ticks=args.budget_usd, calibration_variation=calibration)
+            write_json(directory / "manifest.json", manifest)
+            execute(parser, directory, manifest, cfg, key, scenarios, baseline, archived, Spend(args.budget_usd))
+
+
+def describe_suite(parser, installed, seed):
+    training = batches(seed)
+    names = [name for batch in training for name in batch]
+    names.extend(name for tasks in VALIDATION.values() for name in tasks)
+    scenarios, candidates = select_scenarios(seed)
+    if set(names) - set(candidates):
+        parser.error("a pilot scenario is missing from the eligible ToolSandbox pool")
+    return scenarios, {"protocol": PROTOCOL, "benchmark": installed, "clock": CLOCK.isoformat(),
+                       "time_zone": "UTC", "training_families": TRAIN, "validation_families": VALIDATION,
+                       "screening_batches": training}
+
+
+def resume_search(parser, args, installed, directory):
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    status_path = directory / "status.json"
+    if manifest.get("command") != "search":
+        parser.error("only search experiments can be resumed")
+    if status_path.exists() and json.loads(status_path.read_text(encoding="utf-8"))["status"] == "complete":
+        parser.error("this search experiment is already complete")
+    previous = json.loads((directory / "resume_settings.json").read_text(encoding="utf-8")) if (
+        directory / "resume_settings.json").exists() else {}
+    cfg = PilotConfig.model_validate(manifest["config"])
+    budget = args.budget_usd or previous.get("budget_ticks", manifest["search_budget_ticks"])
+    cfg = cfg.model_copy(update={"designer_timeout": args.designer_timeout
+                                or previous.get("designer_timeout", cfg.designer_timeout)})
+    with pilot_clock():
+        scenarios, current = describe_suite(parser, installed, cfg.seed)
+        if any(manifest.get(k) != v for k, v in json.loads(json.dumps(current)).items()):
+            parser.error("saved protocol, benchmark or tasks differ from the current pilot")
+        spend = Spend(budget)
+        spend.resume(directory)
+        if args.dry_run:
+            print(json.dumps({"resume": str(directory), **spend.report(),
+                              "designer_timeout": cfg.designer_timeout}, indent=2))
+            return
+        key = os.getenv("XAI_API_KEY")
+        if not key:
+            parser.error("set XAI_API_KEY to resume a live run")
+        if spend.report()["search_ticks"] >= budget:
+            parser.error("observed search spend has reached the cap. Raise the total budget with --budget-usd.")
+        write_json(directory / "resume_settings.json",
+                   {"budget_ticks": budget, "designer_timeout": cfg.designer_timeout,
+                    "resumed_at": datetime.now(timezone.utc).isoformat()})
+        unknown = sum(row["unknown"] for row in spend.rows.values())
+        if unknown:
+            print(f"Resuming with {unknown} earlier request(s) of unknown cost. Budget covers observed spend.", flush=True)
+        baseline = read_prompts(directory / "reference")
+        execute(parser, directory, manifest, cfg, key, scenarios, baseline, None, spend, resume=True)
+
+
+def execute(parser, directory, manifest, cfg, key, scenarios, baseline, archived, spend, *, resume=False):
+    training = manifest["screening_batches"]
+    train = [name for batch in training for name in batch]
+    validation = [name for names in VALIDATION.values() for name in names]
+    print(f"{'Resuming' if resume else 'Experiment'}: {directory}", flush=True)
+    evaluate = PilotRollouts(key, cfg, scenarios, spend, resume_directory=directory if resume else None)
+    status = {"status": "running"}
+    write_json(directory / "status.json", status)
+    failure = None
+    try:
+        if manifest["command"] == "calibrate":
+            calibrate(directory, cfg, baseline, archived, train, evaluate)
+            reason = None
+        else:
+            design = PilotDesigner(key, cfg, {name: scenarios[name] for name in train}, spend)
+            reason = search(directory, cfg, manifest["mode"], baseline, training, validation,
+                            evaluate, design, manifest["calibration_variation"], resume=resume)
+        status = {"status": "stopped", "reason": reason} if reason else {"status": "complete"}
+    except BaseException as exc:
+        status = {"status": "stopped", "error_type": type(exc).__name__}
+        if not isinstance(exc, (APIError, BudgetStop, KeyboardInterrupt)):
             raise
-        finally:
-            write_json(directory / "status.json", status)
-            write_json(directory / "expenditure.json", spend.report())
+        failure = exc
+    finally:
+        # Reconcile with trace events, including a call interrupted before it returned.
+        recorded = Spend(spend.limit_ticks)
+        recover_spend(directory, recorded)
+        write_json(directory / "expenditure.json", recorded.report())
+        write_json(directory / "status.json", status)
+    if failure:
+        message = f"{type(failure).__name__}: {failure}\nSaved experiment: {directory}\n"
+        if manifest["command"] == "search":
+            message += f"Resume with: python scripts/prompt_pilot.py search --resume {directory}\n"
+        parser.exit(130 if isinstance(failure, KeyboardInterrupt) else 1, message)

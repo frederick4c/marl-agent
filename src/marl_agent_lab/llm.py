@@ -11,7 +11,7 @@ class GrokClient:
     def __init__(self, key: str, model: str, emit: Callable[..., None], *,
                  temperature: Optional[float] = None, max_tokens: Optional[int] = None,
                  reasoning_effort: Optional[str] = None, attempts: int = 3, client: Any = None, sleep: Callable = time.sleep,
-                 cache_key: Optional[str] = None, before_request: Optional[Callable] = None):
+                 cache_key: Optional[str] = None, before_request: Optional[Callable] = None, read_timeout: float = 60):
         if not key or not model:
             raise ValueError("XAI_API_KEY and XAI_MODEL must both be set")
         if attempts < 1:
@@ -24,7 +24,7 @@ class GrokClient:
         # The installed OpenAI 1.17.0 passes the removed `proxies` argument when
         # constructing its own HTTPX client. Supplying one avoids that path.
         self.client = client or OpenAI(api_key=key, base_url="https://api.x.ai/v1",
-                                       http_client=httpx.Client(timeout=60), max_retries=0)
+                                       http_client=httpx.Client(timeout=httpx.Timeout(60, read=read_timeout)), max_retries=0)
 
     def complete(self, role: str, messages: Any, tools: Any, *, response_schema: Any = None) -> Any:
         for attempt in range(1, self.attempts + 1):
@@ -42,6 +42,8 @@ class GrokClient:
                     extra_body["response_format"] = {"type": "json_schema",
                         "json_schema": {"name": role, "strict": True, "schema": response_schema}}
                 request["extra_body"] = extra_body
+                if self.before_request is not None:
+                    self.emit("api_request_start", role=role, attempt=attempt)
                 response = self.client.chat.completions.create(**request)
             except (APIConnectionError, APITimeoutError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
