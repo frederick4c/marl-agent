@@ -19,11 +19,18 @@ class Plan(Contract):
     def check_decision(self):
         if not self.goal.strip() or not self.intended_outcome.strip():
             raise ValueError("goal and intended_outcome must be non-empty")
-        if self.decision == "finish" and (not self.final_response or not self.final_response.strip()):
-            raise ValueError("finish requires a final_response")
+        if self.decision in ("clarify", "finish") and (not self.final_response or not self.final_response.strip()):
+            raise ValueError(f"{self.decision} requires a nonblank final_response")
         if self.decision == "act" and self.final_response is not None:
             raise ValueError("act requires a null final_response")
         return self
+
+
+class PilotPlan(Plan):
+    decision: Literal["act", "clarify", "finish"]
+    final_response: Optional[str] = Field(
+        description="Nonblank question on clarify, nonblank answer on finish, null on act."
+    )
 
 
 class Review(Contract):

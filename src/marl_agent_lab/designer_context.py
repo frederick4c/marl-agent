@@ -43,7 +43,7 @@ def environment_context(config, training_scenarios):
     }
 
 
-def training_diagnostics(rows, allowed_scenarios):
+def training_diagnostics(rows, allowed_scenarios, *, chronological=False):
     diagnostics = []
     for row in rows:
         if row["scenario"] not in allowed_scenarios:
@@ -53,6 +53,8 @@ def training_diagnostics(rows, allowed_scenarios):
         if len(starts) != 1 or starts[0].get("scenario") != row["scenario"]:
             raise ValueError("training trace scenario does not match its diagnostic row")
         trajectory = []
+        ordered = []
+        anchor = -1
         for event in events:
             kind = event.get("event")
             if kind == "message":
@@ -62,12 +64,22 @@ def training_diagnostics(rows, allowed_scenarios):
                     continue
                 if visible is not None and "AGENT" not in visible:
                     continue
-                trajectory.append({k: event.get(k) for k in
-                                   ("sender", "recipient", "content", "openai_function_name", "tool_call_exception")})
-            elif kind in ("team_message", "team_stopped", "invalid_contract", "executor_action"):
-                trajectory.append({k: v for k, v in event.items() if k != "timestamp"})
+                entry = {k: event.get(k) for k in
+                         ("sender", "recipient", "content", "openai_function_name", "tool_call_exception")}
+                trajectory.append(entry)
+                ordered.append((event.get("sandbox_message_index", 0), 0, entry))
+            elif kind in ("team_message", "team_stopped", "invalid_contract", "executor_action",
+                          "executor_retry", "executor_blocker"):
+                entry = {k: v for k, v in event.items() if k != "timestamp"}
+                trajectory.append(entry)
+                anchor = event.get("after_message_index", anchor)
+                ordered.append((anchor, 1, entry))
+        if chronological:
+            trajectory = [entry for _, _, entry in sorted(ordered, key=lambda item: item[:2])]
         usage = json.loads((Path(row["run_dir"]) / "usage.json").read_text())
         diagnostics.append({k: row.get(k) for k in ("scenario", "repeat", "status", "similarity", "passed",
                                                   "reward", "cost_usd", "failure_penalty_usd", "error_type")})
         diagnostics[-1].update({"trajectory": trajectory, "usage": usage})
+        if chronological:
+            diagnostics[-1].update({key: row.get(key) for key in ("audit_passed", "audit_reason")})
     return diagnostics

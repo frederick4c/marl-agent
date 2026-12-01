@@ -39,7 +39,7 @@ def record_trajectory(trace, context):
 
 def run(key, model, output, *, temperature=None, max_tokens=None, attempts=3,
         team=False, max_actions=5, scenario_name="get_cellular", scenario_instance=None, run_id=None,
-        prompt_directory=PROMPT_DIRECTORY):
+        prompt_directory=PROMPT_DIRECTORY, pilot=False, meter=None):
     run_id = run_id or uuid.uuid4().hex
     run_dir = Path(output) / run_id
     trace = JsonlTrace(run_dir / "events.jsonl", key)
@@ -54,9 +54,15 @@ def run(key, model, output, *, temperature=None, max_tokens=None, attempts=3,
     scenario = None
     roles = {}
     try:
-        llm = GrokClient(key, model, trace.emit, temperature=temperature, max_tokens=max_tokens, attempts=attempts, cache_key=run_id)
+        def emit_api(event, **fields):
+            trace.emit(event, **fields)
+            meter.observe(event, fields.get("usage"))
+
+        llm = GrokClient(key, model, emit_api if meter else trace.emit, temperature=temperature, max_tokens=max_tokens, attempts=attempts, cache_key=run_id,
+                         **({"before_request": meter.check} if meter else {}))
         scenario = scenario_instance if scenario_instance is not None else named_single_tool_call_scenarios(ToolBackend.DEFAULT)[scenario_name]
-        agent = TeamAgent(llm, trace.emit, max_actions=max_actions, prompt_directory=prompt_directory) if team else GrokAgent(llm)
+        agent = TeamAgent(llm, trace.emit, max_actions=max_actions, prompt_directory=prompt_directory,
+                          **({"pilot": True} if pilot else {})) if team else GrokAgent(llm)
         roles = {RoleType.AGENT: agent, RoleType.USER: GrokUser(llm),
                  RoleType.EXECUTION_ENVIRONMENT: ExecutionEnvironment()}
         result = scenario.play_and_evaluate(roles=roles, output_directory=run_dir, scenario_name=scenario_name)

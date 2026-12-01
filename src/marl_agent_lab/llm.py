@@ -11,7 +11,7 @@ class GrokClient:
     def __init__(self, key: str, model: str, emit: Callable[..., None], *,
                  temperature: Optional[float] = None, max_tokens: Optional[int] = None,
                  reasoning_effort: Optional[str] = None, attempts: int = 3, client: Any = None, sleep: Callable = time.sleep,
-                 cache_key: Optional[str] = None):
+                 cache_key: Optional[str] = None, before_request: Optional[Callable] = None):
         if not key or not model:
             raise ValueError("XAI_API_KEY and XAI_MODEL must both be set")
         if attempts < 1:
@@ -19,6 +19,7 @@ class GrokClient:
         self.model, self.emit, self.attempts, self.sleep = model, emit, attempts, sleep
         self.cache_key = cache_key or uuid4().hex
         self.reasoning_effort = reasoning_effort
+        self.before_request = before_request
         self.parameters = {k: v for k, v in {"temperature": temperature, "max_tokens": max_tokens}.items() if v is not None}
         # The installed OpenAI 1.17.0 passes the removed `proxies` argument when
         # constructing its own HTTPX client. Supplying one avoids that path.
@@ -27,6 +28,8 @@ class GrokClient:
 
     def complete(self, role: str, messages: Any, tools: Any, *, response_schema: Any = None) -> Any:
         for attempt in range(1, self.attempts + 1):
+            if self.before_request is not None:
+                self.before_request()
             start = time.monotonic()
             try:
                 request = {"model": self.model, "messages": messages, "tools": tools, **self.parameters}
